@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from tram_depot_feats.depot_feat_audit import DepotFeatureAuditLedger
+from tram_depot_feats.dispatch_scoring import (
+    DispatchScorePolicyConfig,
+    DispatchScorer,
+    canonical_request_fingerprint,
+    mark_deduped,
+    resolve_request_key,
+)
 from tram_depot_feats.depot_stream_guard import (
     StreamGuardConfig,
     guard_turnaround_stream,
@@ -75,6 +83,9 @@ class TramFeatureHub:
         self.welford_cfg = WelfordConfig.from_mapping(self.policy_data.get("welford"))
         self.mux_cfg = MuxPolicyConfig.from_mapping(self.policy_data.get("signal_mux"))
         self.drift_cfg = DriftProbeConfig.from_mapping(self.policy_data.get("drift_probe"))
+        self.scoring_cfg = DispatchScorePolicyConfig.from_mapping(
+            self.policy_data.get("dispatch_scoring")
+        )
 
         batch_cfg = self.policy_data.get("batch_packer") or {}
         self.pad_sentinel = float(batch_cfg.get("pad_sentinel", -9999.0))
@@ -90,10 +101,17 @@ class TramFeatureHub:
             depot_baselines=self.baseline_data.get("depot_baselines"),
             neighbor_topology=self.baseline_data.get("neighbor_topology"),
         )
+        self.dispatch_scorer = DispatchScorer(
+            policy=self.scoring_cfg,
+            depot_baselines=self.baseline_data.get("depot_baselines"),
+        )
         self.audit_ledger = DepotFeatureAuditLedger()
         existing_entries = self.wal_store.load_audit_entries()
         if existing_entries:
             self.audit_ledger.load_entries(existing_entries)
+        # Idempotent request -> first audit linkage, shared by single and batch paths.
+        self._audit_lock = threading.Lock()
+        self._request_dedup: dict[str, dict[str, Any]] = self.wal_store.load_dedup_records()
 
         self.contract_vault = TramContractVault(
             db_path=db_path,
@@ -175,8 +193,19 @@ class TramFeatureHub:
         self,
         request: Mapping[str, Any],
         record_audit: bool = True,
+        request_key: str | None = None,
     ) -> tuple[dict[str, Any], TramSequenceItem]:
         active = self.contract_vault.get_active_contract()
+        raw_request_id = resolve_request_key(request)
+        if request_key:
+            dedup_key = request_key
+        elif raw_request_id is not None:
+            # Caller-supplied idempotency key shared by single and batch retries.
+            dedup_key = f"req:{raw_request_id}"
+        else:
+            # Deterministic content fingerprint so byte-identical retries of the
+            # same logical request (single<->batch, no explicit id) still audit once.
+            dedup_key = f"fp:{canonical_request_fingerprint(request)}"
         decision_ts = request.get("decision_ts", "2026-12-06T07:30:00Z")
         depot_track = str(request.get("depot_track") or request.get("track_id") or "T-01")
         stream_snap = guard_turnaround_stream(
@@ -278,24 +307,6 @@ class TramFeatureHub:
         single_batch = pack_masked_batch([seq_item], pad_sentinel=self.pad_sentinel)
         single_proj = masked_pool_and_project(single_batch, weights=self.projection_weights)[0]
 
-        if record_audit:
-            entry = self.audit_ledger.record_frame(
-                tram_id=stream_snap.tram_id,
-                decision_ts=stream_snap.decision_ts_iso,
-                contract_version=active.version,
-                config_hash=active.config_hash,
-                fallback_tier=mux_result.tier.value,
-                ood_rejected=mux_result.ood_rejected,
-                dropped_future_count=stream_snap.dropped_future_count,
-                payload_summary={
-                    "depot_track": stream_snap.depot_track,
-                    "dispatch_logit": single_proj.dispatch_logit,
-                    "source_schema": canonical_interlocking.source_version,
-                    "zero_var_channels": list(welford_res.zero_var_channels),
-                },
-            )
-            self.wal_store.append_audit_entry(entry)
-
         frame_dict = {
             "tram_id": stream_snap.tram_id,
             "contract_version": active.version,
@@ -306,6 +317,87 @@ class TramFeatureHub:
             "welford": welford_res.to_dict(),
             "projection": single_proj.to_dict(),
         }
+
+        # Shared scoring/triage choke point: the same policy guards single and
+        # batch paths, including the hard OOD no-NORMAL invariant.
+        score_result = self.dispatch_scorer.score_frame(
+            frame_dict,
+            request,
+            request_id=raw_request_id,
+        )
+
+        dedup_record = self._request_dedup.get(dedup_key) if dedup_key else None
+        if record_audit and dedup_record is not None:
+            # Same logical request retried between the single and batch entry
+            # points: reuse the original hash-chained audit entry instead of
+            # appending a duplicate.
+            score_result = mark_deduped(
+                score_result,
+                audit_seq=int(dedup_record["audit_seq"]),
+                audit_frame_id=str(dedup_record["frame_id"]),
+            )
+            score_dict = score_result.to_dict()
+            frame_dict["dispatch_score"] = score_dict
+            frame_dict["dispatch_scoring"] = score_dict
+            frame_dict["dispatch_status"] = score_result.status
+            frame_dict["dispatch_score_value"] = score_result.score
+            frame_dict["audit"] = {
+                "recorded": False,
+                "deduped": True,
+                "request_key": dedup_key,
+                "request_id": raw_request_id,
+                "audit_seq": int(dedup_record["audit_seq"]),
+                "frame_id": str(dedup_record["frame_id"]),
+            }
+            return frame_dict, seq_item
+
+        if record_audit:
+            with self._audit_lock:
+                entry = self.audit_ledger.record_frame(
+                    tram_id=stream_snap.tram_id,
+                    decision_ts=stream_snap.decision_ts_iso,
+                    contract_version=active.version,
+                    config_hash=active.config_hash,
+                    fallback_tier=mux_result.tier.value,
+                    ood_rejected=mux_result.ood_rejected,
+                    dropped_future_count=stream_snap.dropped_future_count,
+                    payload_summary={
+                        "depot_track": stream_snap.depot_track,
+                        "dispatch_logit": single_proj.dispatch_logit,
+                        "source_schema": canonical_interlocking.source_version,
+                        "zero_var_channels": list(welford_res.zero_var_channels),
+                        "request_id": raw_request_id,
+                        "dedup_key": dedup_key,
+                        "dispatch_status": score_result.status,
+                        "dispatch_score": score_result.score,
+                        "availability_score": score_result.availability_score,
+                    },
+                )
+                self.wal_store.append_audit_entry(entry)
+                if dedup_key is not None:
+                    linkage = {
+                        "request_key": dedup_key,
+                        "audit_seq": entry.seq,
+                        "frame_id": entry.frame_id,
+                        "tram_id": stream_snap.tram_id,
+                        "status": score_result.status,
+                        "score": score_result.score,
+                    }
+                    self._request_dedup[dedup_key] = linkage
+                    self.wal_store.save_dedup_record(
+                        request_key=dedup_key,
+                        audit_seq=entry.seq,
+                        frame_id=entry.frame_id,
+                        tram_id=stream_snap.tram_id,
+                        status=score_result.status,
+                        score=score_result.score,
+                    )
+
+        score_dict = score_result.to_dict()
+        frame_dict["dispatch_score"] = score_dict
+        frame_dict["dispatch_scoring"] = score_dict
+        frame_dict["dispatch_status"] = score_result.status
+        frame_dict["dispatch_score_value"] = score_result.score
         return frame_dict, seq_item
 
     def assemble_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -336,6 +428,71 @@ class TramFeatureHub:
             "batch_projections": [p.to_dict() for p in batch_projections],
             "parity_report": parity.to_dict(),
         }
+
+    def score_dispatch(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Assemble one trip frame and return its dispatch score/triage result."""
+        frame = self.assemble_frame(request)
+        return dict(frame["dispatch_score"])
+
+    def score_dispatch_batch(
+        self,
+        requests: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Assemble a batch and return one dispatch score result per trip.
+
+        Every item shares the same scoring choke point as the single endpoint,
+        and per-item request keys suppress duplicate audit records when a request
+        is retried across the single and batch entry points.
+        """
+        batch_result = self.assemble_batch(requests)
+        results = [dict(frame["dispatch_score"]) for frame in batch_result["frames"]]
+        status_counts: dict[str, int] = {}
+        for result in results:
+            status = str(result.get("status"))
+            status_counts[status] = status_counts.get(status, 0) + 1
+        return {
+            "results": results,
+            "scores": results,
+            "dispatch_scores": results,
+            "count": len(results),
+            "status_counts": status_counts,
+            "parity_report": batch_result["parity_report"],
+        }
+
+    # Descriptive aliases for callers using alternate vocabulary.
+    def dispatch_scoring(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch`."""
+        return self.score_dispatch(request)
+
+    def dispatch_score(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch`."""
+        return self.score_dispatch(request)
+
+    def score_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch`."""
+        return self.score_dispatch(request)
+
+    def classify_dispatch(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch` returning the verdict-bearing score."""
+        return self.score_dispatch(request)
+
+    def score_dispatch_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch`."""
+        return self.score_dispatch(request)
+
+    def score_batch(
+        self,
+        requests: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch_batch`."""
+        return self.score_dispatch_batch(requests)
+
+    def dispatch_scores_batch(
+        self,
+        requests: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Alias of :meth:`score_dispatch_batch`."""
+        return self.score_dispatch_batch(requests)
 
     def upgrade_contract(
         self,

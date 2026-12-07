@@ -86,6 +86,8 @@ def create_http_server(
                                     {"method": "GET", "path": "/api/audit/ledger"},
                                     {"method": "POST", "path": "/api/features/frame"},
                                     {"method": "POST", "path": "/api/features/batch"},
+                                    {"method": "POST", "path": "/api/dispatch/score"},
+                                    {"method": "POST", "path": "/api/dispatch/batch"},
                                     {"method": "POST", "path": "/api/stats/welford/fit"},
                                     {"method": "POST", "path": "/api/contract/upgrade"},
                                     {"method": "POST", "path": "/api/contract/rollback"},
@@ -145,6 +147,23 @@ def create_http_server(
                             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "requests must be a list"})
                             return
                         result = hub.assemble_batch(items)
+                        self._send_json(HTTPStatus.OK, result)
+                        return
+                    if route in ("/api/dispatch/score", "/api/dispatch/frame", "/api/features/score"):
+                        result = hub.score_dispatch(body)
+                        self._send_json(HTTPStatus.OK, result)
+                        return
+                    if route in (
+                        "/api/dispatch/batch",
+                        "/api/dispatch/scores",
+                        "/api/dispatch/score/batch",
+                        "/api/features/scores",
+                    ):
+                        items = body.get("requests")
+                        if not isinstance(items, list):
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "requests must be a list"})
+                            return
+                        result = hub.score_dispatch_batch(items)
                         self._send_json(HTTPStatus.OK, result)
                         return
                     if route == "/api/stats/welford/fit":

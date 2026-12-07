@@ -6,7 +6,7 @@
 
 ## 2. 模块划分与依赖拓扑
 
-系统采用严格单向有向无环图（DAG）组织 8 个独立功能子包，并由顶层协调器 `feature_hub.py` 与 SQLite WAL 存储层 `wal_store.py` 串联：
+系统采用严格单向有向无环图（DAG）组织 9 个独立功能子包，并由顶层协调器 `feature_hub.py` 与 SQLite WAL 存储层 `wal_store.py` 串联：
 
 1. `depot_stream_guard`：无跨模块依赖，负责车号规范化（NFKC、去零宽字符、保留前导零）、空值哨兵替换及 `event_ts <= decision_ts` 因果截断。
 2. `turnout_schema_bridge`：无跨模块依赖，负责道岔与股道联锁特征跨代桥接、速度分箱与基于 `config_hash` 的转换缓存。
@@ -16,6 +16,7 @@
 6. `tram_contract_vault`：依赖 `wal_store` 与下游缓存接口（`turnout_schema_bridge`、`signal_outage_mux`、`depot_feat_audit`），执行 DAG 环路检查、乐观锁升版/回切与 `config_hash` 广播失效。
 7. `depot_feat_audit`：无跨模块依赖，维护 SHA-256 哈希链审计台账与同目录临时文件原子替换导出。
 8. `tram_drift_probe`：无跨模块依赖，负责特征 PSI 漂移、断流率与空桶/零正例场景下的安全离线评测。
+9. `dispatch_scoring`：无跨模块依赖的评分/分流策略层，消费组装完成的特征帧，输出百分制调度分、可用分、置信度与 `NORMAL/DEGRADED/MANUAL_REVIEW` 裁决；单车与批量共用同一裁决 choke point，强制 OOD 不得给正常分，并让历史事件车断流时的兜底信号与道岔位置进入可用评分。请求幂等键去重由 `feature_hub` + `wal_store.dispatch_request_dedup` 承载，保证单车/批量重试不重复入审计哈希链。
 
 ## 3. 核心算法与不变量
 
@@ -29,4 +30,4 @@
 
 ## 5. 运维接口与离线评测
 
-系统提供标准 CLI（`demo`、`degraded`、`assemble`、`contract`、`drift`、`serve`）与 `ThreadingHTTPServer` HTTP JSON 接口，默认容器暴露 `8000` 端口并映射宿主机 `19417` 端口。离线评测探针在空分桶、常数列及全负样本下均返回有限数值，避免上线前评估链路中断。
+系统提供标准 CLI（`demo`、`degraded`、`assemble`、`score`、`score-batch`、`contract`、`drift`、`serve`）与 `ThreadingHTTPServer` HTTP JSON 接口，默认容器暴露 `8000` 端口并映射宿主机 `19417` 端口。`/api/dispatch/score` 与 `/api/dispatch/batch` 直接返回三态调度评分，既有特征帧接口的响应中同样内嵌评分块；离线评测探针在空分桶、常数列及全负样本下均返回有限数值，避免上线前评估链路中断。

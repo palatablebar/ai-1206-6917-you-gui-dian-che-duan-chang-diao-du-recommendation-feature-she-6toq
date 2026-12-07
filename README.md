@@ -14,15 +14,19 @@
 - `tram_contract_vault`：特征契约版本升版与回切，SQLite WAL `BEGIN IMMEDIATE` 乐观锁、特征血缘 DAG 环路检测及 `config_hash` 广播失效。
 - `depot_feat_audit`：特征帧契约血缘与兜底切换哈希链台账，支持同目录临时文件 + `os.replace` 原子 JSON 导出。
 - `tram_drift_probe`：离线特征 PSI 分布漂移、断流率与安全正例评估探针。
+- `dispatch_scoring`：每趟车调度评分与 `NORMAL`/`DEGRADED`/`MANUAL_REVIEW` 三态分流；OOD 单车/批量均禁正常分，历史事件车断流时兜底信号与道岔位置参与可用评分，并按 `request_id` 对单车/批量重试做审计幂等去重。
 
 ## 快速运行
 
 ```bash
 PYTHONPATH=src python3 -m tram_depot_feats.cli demo
 PYTHONPATH=src python3 -m tram_depot_feats.cli degraded
+PYTHONPATH=src python3 -m tram_depot_feats.cli score
 PYTHONPATH=src python3 -m tram_depot_feats.cli serve --host 0.0.0.0 --port 8000
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+调度评分端点：`POST /api/dispatch/score`（单车）与 `POST /api/dispatch/batch`（批量）；既有 `/api/features/frame`、`/api/features/batch` 的响应帧也内嵌 `dispatch_score` 三态评分块。同一 `request_id` 在单车与批量之间重试只记录一条审计。
 
 ## 容器部署
 

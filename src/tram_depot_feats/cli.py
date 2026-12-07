@@ -64,6 +64,16 @@ def build_parser() -> argparse.ArgumentParser:
     asm_p.add_argument("--track-id", default="T-01")
     asm_p.add_argument("--decision-ts", default="2026-12-06T07:30:00Z")
 
+    score_p = sub.add_parser("score", help="Return the per-trip dispatch score and normal/degraded/manual verdict")
+    score_p.add_argument("--request-file", help="Path to one request JSON (defaults to a clean sample trip)")
+
+    score_batch_p = sub.add_parser("score-batch", help="Return dispatch scores for a batch request JSON file")
+    score_batch_p.add_argument(
+        "--request-file",
+        required=True,
+        help="Path to JSON containing a 'requests' list (or a bare list of requests)",
+    )
+
     ctr_p = sub.add_parser("contract", help="Inspect, upgrade, or rollback feature contracts")
     ctr_sub = ctr_p.add_subparsers(dest="contract_action", required=True)
     ctr_sub.add_parser("active", help="Show active contract")
@@ -120,6 +130,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ],
             }
         out = hub.assemble_frame(req)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "score":
+        if args.request_file:
+            req = json.loads(Path(args.request_file).read_text(encoding="utf-8"))
+        else:
+            req = {
+                "request_id": "CLI-SCORE-DEMO",
+                "tram_id": "0042",
+                "depot_track": "T-01",
+                "decision_ts": "2026-12-06T07:30:00Z",
+                "events": [
+                    {
+                        "event_ts": "2026-12-06T07:20:00Z",
+                        "headway_sec": 318.0,
+                        "dwell_sec": 47.0,
+                        "turnaround_sec": 250.0,
+                    }
+                ],
+                "telemetry": {
+                    "track_id": "T-01",
+                    "observed_ts": "2026-12-06T07:29:45Z",
+                    "stream_alive": True,
+                    "headway_sec": 318.0,
+                    "dwell_sec": 47.0,
+                    "turnout_temp_c": 22.5,
+                    "axle_voltage_v": 24.0,
+                    "track_circuit_ma": 320.0,
+                },
+            }
+        out = hub.score_dispatch(req)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "score-batch":
+        payload = json.loads(Path(args.request_file).read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            requests = payload
+        elif isinstance(payload, dict) and isinstance(payload.get("requests"), list):
+            requests = payload["requests"]
+        else:
+            print(json.dumps({"error": "request file must contain a requests list"}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        out = hub.score_dispatch_batch(requests)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
 

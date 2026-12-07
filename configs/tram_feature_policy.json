@@ -45,6 +45,31 @@
     "parity_tolerance": 1e-6,
     "projection_weights": [0.42, -0.31, 0.27, 0.18, -0.22, 0.15]
   },
+  "dispatch_scoring": {
+    "z_tolerance": 3.0,
+    "ood_energy_threshold": 16.0,
+    "weights": {"timing": 0.3, "signal": 0.4, "position": 0.15, "interlocking": 0.15},
+    "availability_weights": {"signal": 0.55, "position": 0.15, "interlocking": 0.3},
+    "tier_signal_base": {
+      "L1_LIVE": 1.0,
+      "L2_NEIGHBOR": 0.88,
+      "L3_BASELINE": 0.7,
+      "OOD_REJECTED": 0.1
+    },
+    "tier_confidence": {
+      "L1_LIVE": 1.0,
+      "L2_NEIGHBOR": 0.9,
+      "L3_BASELINE": 0.75,
+      "OOD_REJECTED": 0.25
+    },
+    "manual_aspect_severity": 1.0,
+    "manual_lock_integrity_below": 0.5,
+    "manual_min_timing_coverage": 0.5,
+    "history_outage_manual_position_health": 0.4,
+    "degraded_sanitized_null_threshold": 1,
+    "null_confidence_penalty": 0.02,
+    "missing_channel_confidence_penalty": 0.08
+  },
   "drift_probe": {
     "num_bins": 10,
     "psi_warn_threshold": 0.15,

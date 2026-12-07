@@ -96,6 +96,19 @@ class TramWalStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_request_dedup (
+                    request_key TEXT PRIMARY KEY,
+                    audit_seq INTEGER NOT NULL,
+                    frame_id TEXT NOT NULL,
+                    tram_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    score REAL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
         finally:
             conn.close()
 
@@ -155,6 +168,55 @@ class TramWalStore:
                     )
                 )
             return result
+        finally:
+            conn.close()
+
+    def save_dedup_record(
+        self,
+        request_key: str,
+        audit_seq: int,
+        frame_id: str,
+        tram_id: str,
+        status: str,
+        score: float | None,
+    ) -> None:
+        """Persist the first audit linkage for an idempotent request key."""
+        with self.begin_immediate() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO dispatch_request_dedup (
+                    request_key, audit_seq, frame_id, tram_id, status, score, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(request_key),
+                    int(audit_seq),
+                    str(frame_id),
+                    str(tram_id),
+                    str(status),
+                    None if score is None else float(score),
+                    _utc_now_iso(),
+                ),
+            )
+
+    def get_dedup_record(self, request_key: str) -> dict[str, Any] | None:
+        """Return the persisted dedup linkage for a request key, or None."""
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM dispatch_request_dedup WHERE request_key = ?",
+                (str(request_key),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def load_dedup_records(self) -> dict[str, dict[str, Any]]:
+        """Load all request-key -> audit linkage records (for hub restart)."""
+        conn = self.connect()
+        try:
+            rows = conn.execute("SELECT * FROM dispatch_request_dedup ORDER BY request_key ASC").fetchall()
+            return {str(row["request_key"]): dict(row) for row in rows}
         finally:
             conn.close()
 
